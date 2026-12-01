@@ -406,7 +406,7 @@ def create_app(ctx: AppContext, mcp_server=None) -> FastAPI:
             except adb.ReverseFailed as e:
                 raise HTTPException(409, str(e))
         elif action == "proxy-off":
-            msg = await adb.clear_proxy(serial)
+            msg = await adb.clear_proxy(serial, ctx.proxy_port)
         elif action == "push-ca":
             if not ctx.ca_path.exists():
                 raise HTTPException(404, "CA not generated yet")
