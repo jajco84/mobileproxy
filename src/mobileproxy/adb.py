@@ -89,7 +89,7 @@ async def set_proxy_all(proxy_port: int, enable: bool, emulators_only: bool = Tr
         if dev["state"] != "device" or (emulators_only and not dev["emulator"]):
             continue
         try:
-            msg = await (set_proxy(dev["serial"], proxy_port) if enable else clear_proxy(dev["serial"]))
+            msg = await (set_proxy(dev["serial"], proxy_port) if enable else clear_proxy(dev["serial"], proxy_port))
             results.append({"serial": dev["serial"], "message": msg})
         except ReverseFailed as e:
             results.append({"serial": dev["serial"], "message": str(e), "error": True})
@@ -120,14 +120,37 @@ async def set_proxy(serial: str, proxy_port: int) -> str:
     return "; ".join(log)
 
 
-async def clear_proxy(serial: str) -> str:
-    code, out = await _run("-s", serial, "shell", "settings", "put", "global", "http_proxy", ":0")
+# Android mirrors http_proxy into these keys and loads them as the global proxy at boot. They can be left
+# behind with http_proxy already cleared (seen on a Huawei), so the device still uses a proxy that is gone.
+GLOBAL_PROXY_KEYS = ("global_http_proxy_host", "global_http_proxy_port", "global_http_proxy_exclusion_list")
+
+
+async def clear_proxy(serial: str, proxy_port: Optional[int] = None) -> str:
+    # The system re-applies the global proxy only when http_proxy actually changes, and writing ":0" over ":0"
+    # is not a change. Deleting http_proxy first guarantees the put re-applies an empty proxy, which also
+    # rewrites the mirrored keys. One shell call keeps this to a single adb round-trip; only failures print.
+    keys = " ".join((*GLOBAL_PROXY_KEYS, "http_proxy"))
+    script = (f'for k in {keys}; do settings delete global $k >/dev/null || echo "delete $k failed"; done; '
+              f'settings put global http_proxy :0 || echo "put http_proxy failed"')
+    code, out = await _run("-s", serial, "shell", script)
+    # Keep the reverse if the clear failed: the device may still route through 127.0.0.1:PORT.
+    if proxy_port and not serial.startswith("emulator-") and code == 0 and "failed" not in out:
+        await _run("-s", serial, "reverse", "--remove", f"tcp:{proxy_port}")
     return out or ("proxy cleared" if code == 0 else "failed")
 
 
 async def get_proxy(serial: str) -> str:
-    _, out = await _run("-s", serial, "shell", "settings", "get", "global", "http_proxy")
-    return out
+    """Effective proxy: http_proxy, or the global_http_proxy_host/port pair left behind on some devices."""
+    script = "; ".join(f"settings get global {k}"
+                       for k in ("http_proxy", "global_http_proxy_host", "global_http_proxy_port"))
+    _, out = await _run("-s", serial, "shell", script)
+    lines = [line.strip() for line in out.splitlines()]
+    if len(lines) != 3:
+        return out  # adb error text
+    http_proxy, host, port = lines
+    if _norm_proxy(http_proxy) or not _norm_proxy(host):
+        return http_proxy
+    return f"{host}:{port}" if _norm_proxy(port) not in ("", "0") else host
 
 
 async def push_ca(serial: str, cert_path: Path) -> str:
